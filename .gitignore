@@ -1,0 +1,17 @@
+/tools/
+!/tools/
+/tools/*
+!/tools/apply-project-patches.ps1
+/build/
+/android/.gradle/
+/android/app/build/
+/android/app/.cxx/
+/android/local.properties
+/release/local/
+/release/public/*.exe
+*.nes
+*.zip
+*.7z
+*.pdb
+*.jks
+*.keystore

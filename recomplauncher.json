@@ -1,0 +1,52 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Donkey Kong Arcade NES PC-Port by edremix",
+  "retroachievements": true,
+  "inputs": [
+    {
+      "id": "game",
+      "role": "game",
+      "label": "Your Donkey Kong NES ROM (.nes)",
+      "formats": [
+        { "type": "file", "extensions": ["nes"] }
+      ]
+    }
+  ],
+  "start": {
+    "program": ["DonkeyKongNES.exe"],
+    "env": {
+      "NESRECOMP_DIAGNOSTICS_DIR": "{data}/diagnostics",
+      "NESRECOMP_REPLAY_DIR": "{data}/replays",
+      "NESRECOMP_RA_ROM": "{input:game}",
+      "NESRECOMP_RA_DATA_DIR": "{data}/retroachievements"
+    },
+    "args": [
+      "--config",
+      "{data}/config.ini",
+      "--save-file",
+      "{data}/DonkeyKong.sav",
+      "{input:game}"
+    ]
+  },
+  "config": [
+    {
+      "id": "main",
+      "format": "ini",
+      "file": [{ "path": "{data}/config.ini" }]
+    }
+  ],
+  "saves": [
+    "{data}/config.ini",
+    "{data}/DonkeyKong.sav",
+    "{data}/saves"
+  ],
+  "folders": {
+    "mods": [{ "path": "{data}/mods" }],
+    "logs": [{ "path": "{data}/diagnostics" }]
+  },
+  "actions": [
+    { "id": "mods", "label": "Open Mods Folder", "open": "mods" },
+    { "id": "diagnostics", "label": "Open Diagnostics Folder", "open": "logs" }
+  ]
+}
