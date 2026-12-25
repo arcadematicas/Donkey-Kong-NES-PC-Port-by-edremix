@@ -78,6 +78,18 @@ recordings. `frame_begin`:
 The first frame only records the flags: power-on RAM is garbage (0x0F/0xF0)
 and must not be read as a rising edge.
 
+Mixing: per-voice gain (loops/music 0.6, SFX 1.0) plus a soft tanh-like
+limiter (linear to +/-24000, asymptote to +/-32767) instead of the old hard
+clamp, so overlapping voices do not clip audibly. Loops (hammer/bgm) are
+stopped on death ($96==0xFF or $FF&01 edge) and on phase change ($FD&08
+edge), not only when $06A3 changes. Walking ($FF&08) uses a sticky latch:
+any frame where the bit is seen counts as one step (the raw transient value
+can miss steps), consumed so the next step re-arms.
+
+Validate headless with `scripts/test-audio.sh` (needs the game-folder binary,
+since clips load from `<exe dir>/arcade`): it runs `--wav-out` with
+`SDL_VIDEODRIVER=dummy` and checks non-silence + energy in the clip windows.
+
 Clips live in `<exe dir>/arcade/<name>.pcm` (mono s16le 44.1 kHz):
 `walking jump jumpbar itemget death hammer howhigh intro1 intro1_long bacmusic`.
 `scripts/fetch_arcade_audio.sh` downloads the arcade WAVs (classicgaming.cc)

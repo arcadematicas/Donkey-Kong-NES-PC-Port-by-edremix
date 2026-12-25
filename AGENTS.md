@@ -67,7 +67,8 @@ Dependencias ya clonadas en `port/tools/`: `source-checkout/nesrecomp-master`
 - `--mem-frame N --mem-out F` = volcado de RAM (2KB) al final del frame N.
 - `NESRECOMP_HDPACK_DEBUG=1` = BG sin casar en magenta (diagnóstico del pack).
 - El código de audio se valida comparando firmas de `arcade/*.pcm` dentro de
-  `--wav-out` (ojo: si hay voces solapadas, los bytes son la suma).
+  `--wav-out` (ojo: si hay voces solapadas, los bytes son la suma); automatizado
+  en `scripts/test-audio.sh` (sin display).
 
 ## ROMs y datos
 
@@ -104,6 +105,12 @@ Dependencias ya clonadas en `port/tools/`: `source-checkout/nesrecomp-master`
 - `src/dk_host_extras.c`: monitor format vía cyc_video, overlay de audio arcade
   (10 clips + disparo por RAM), fila de menú `dk.arcade_audio`
   (CHOICE Arcade/NES) y persistencia en `config.ini [Game] ArcadeAudio`.
+- Audio arcade mejorado: ganancia por voz (loops 0.6 / SFX 1.0), limitador
+  suave (asíntota a ±32767) en vez del clamp duro; loops parados al morir
+  ($96==0xFF / flanco $FF&01) y al cambiar de fase (flanco $FD&08); walking
+  con latch sticky de `$FF&08` (no se pierden pasos).
+- `scripts/test-audio.sh`: validación headless del audio (`--wav-out` sin
+  display, comprueba no-silencio + energía en las ventanas de los clips).
 - HD pack por ruta de mods: `mods/packages/dk-hd-mkwong98/1.0.0/`
   (`manifest.toml` + `pack/hires.txt` + PNGs); `state.toml` lo selecciona.
   El pack generado (`dk-hd4x`) sigue instalado como alternativa.
@@ -113,17 +120,17 @@ Dependencias ya clonadas en `port/tools/`: `source-checkout/nesrecomp-master`
 
 - Audio arcade:
   - clips propios para Hit/Fall (hoy `jumpbar` como aproximación) y `walking`
-    por estado/movimiento (hoy depende de que `$FF=$08` llegue a borde).
-  - volumen: hoy suma directa y satura a 32767 (posible clipping); escalar
-    por voz / ganancia.
+    por estado/movimiento (hecho: latch sticky de `$FF&08`).
+  - volumen: hecho (ganancia por voz + limitador suave).
   - completar fanfarrias (PhaseComplete `$02`, KongDefeated `$04`,
-    KongFalling `$10`, GamePause `$40`) con los WAV que existan.
-  - parar loops al morir / cambiar de fase.
+    KongFalling `$10`, GamePause `$40`) con los WAV que existan
+    (classicgaming.cc solo publica los 10 clips actuales; el resto da 404).
+  - parar loops al morir / cambiar de fase: hecho.
 - Menú: revisar persistencia de "Monitor format"; añadir fila de volumen.
 - HD pack: condiciones del pack que no casan (logo del título); usar
   `NESRECOMP_HDPACK_DEBUG=1`.
-- Pruebas: script que valide con `--wav-out` (firmas de clips) y
-  `--present-out` (1024x960 con HD) sin display.
+- Pruebas: hecho `scripts/test-audio.sh` (`--wav-out` sin display); falta
+  validar `--present-out` (1024x960 con HD) sin display.
 - Script de build Linux (`scripts/build-linux.sh`) y README en español.
 
 ## Convenciones

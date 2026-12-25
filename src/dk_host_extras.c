@@ -243,14 +243,22 @@ static const RecompRuntimeUiCallbacks menu_callbacks = {
  * music ($02=25M,$10=100M,$20=HurryUp,$40=Hammer). PCM: <exe>/arcade/*.pcm
  * (mono s16le 44100 Hz). */
 #define ARC_MAX_VOICES 8
+/* Per-voice gain in percent: loops/music sit lower than one-shots so that a
+ * hammer theme plus an SFX does not slam into the limiter. */
+#define ARC_SFX_GAIN 100
+#define ARC_LOOP_GAIN 60
 typedef struct { int16_t *data; uint32_t frames; } ArcClip;
-typedef struct { int clip; uint32_t pos; int loop; int active; } ArcVoice;
+typedef struct { int clip; uint32_t pos; int loop; int active; int gain; } ArcVoice;
 
 static ArcClip arc_clips[10];
 static ArcVoice arc_voices[ARC_MAX_VOICES];
 static int arc_loaded, arc_music_known, arc_flags_known;
 static unsigned char arc_prev_fd, arc_prev_fe, arc_prev_ff, arc_prev_music, arc_prev_status;
 static int arc_status_known;
+/* Sticky latch for the transient walking bit ($FF&08): a set seen in any frame
+ * counts as one step edge, even if the raw value drops back before the next
+ * frame boundary. */
+static int arc_walk_latch;
 
 static const char *const arc_names[10] = {
     "walking", "jump", "jumpbar", "itemget", "death",
@@ -295,6 +303,7 @@ static void arc_play(int clip, int loop) {
         if (!arc_voices[i].active) {
             arc_voices[i].clip = clip; arc_voices[i].pos = 0;
             arc_voices[i].loop = loop; arc_voices[i].active = 1;
+            arc_voices[i].gain = loop ? ARC_LOOP_GAIN : ARC_SFX_GAIN;
             return;
         }
     }
@@ -306,6 +315,17 @@ static void arc_stop_loop(int clip) {
             arc_voices[i].active = 0;
 }
 
+/* Soft limiter instead of the old hard clamp: linear up to +/-24000, then a
+ * tanh-like asymptote to +/-32767, so overlapping voices saturate gently
+ * instead of clipping audibly. */
+static int32_t arc_soft_limit(int32_t x) {
+    int32_t a = x >= 0 ? x : -x;
+    if (a <= 24000) return x;
+    int32_t over = a - 24000;
+    int32_t lim = 24000 + (over * 8767) / (over + 8767);  /* -> 32767 asymptotically */
+    return x > 0 ? lim : -lim;
+}
+
 static void arcade_audio_mix(void *ctx, int16_t *samples, size_t count) {
     (void)ctx;
     for (int i = 0; i < ARC_MAX_VOICES; i++) {
@@ -313,9 +333,8 @@ static void arcade_audio_mix(void *ctx, int16_t *samples, size_t count) {
         if (!v->active) continue;
         ArcClip *c = &arc_clips[v->clip];
         for (size_t k = 0; k < count; k++) {
-            int32_t s = (int32_t)samples[k] + c->data[v->pos];
-            if (s > 32767) s = 32767; else if (s < -32768) s = -32768;
-            samples[k] = (int16_t)s;
+            int32_t s = (int32_t)samples[k] + (int32_t)((int32_t)c->data[v->pos] * v->gain / 100);
+            samples[k] = (int16_t)arc_soft_limit(s);
             if (++v->pos >= c->frames) {
                 if (v->loop) v->pos = 0;
                 else { v->active = 0; break; }
@@ -376,22 +395,32 @@ static void arcade_audio_frame(void *ctx) {
         fd_new = fd & (unsigned char)~arc_prev_fd;
         fe_new = fe & (unsigned char)~arc_prev_fe;
         ff_new = ff & (unsigned char)~arc_prev_ff;
+        /* Sticky walking: $FF&08 is transient; latch any set seen and consume
+         * it, so no step is lost even if the bit drops before the next frame. */
+        if (ff & 0x08) arc_walk_latch = 1;
+        if (arc_walk_latch) { arc_play(0, 0); arc_walk_latch = 0; }
     }
 
     unsigned char st = ram[0x96];
     if (!arc_status_known) { arc_status_known = 1; arc_prev_status = st; }
     else if (st != arc_prev_status) {
         if (st == 0x04) arc_play(1, 0);        /* status 04: jump */
-        else if (st == 0xFF) arc_play(4, 0);   /* status FF: dead */
+        else if (st == 0xFF) {                  /* status FF: dead -> stop loops + death */
+            arc_stop_loop(5); arc_stop_loop(9);
+            arc_play(4, 0);
+        }
         arc_prev_status = st;
     }
+    /* Death also stops the loops via the persistent $96==0xFF / $FF&01 edge. */
+    if (st == 0xFF || (ff_new & 0x01)) { arc_stop_loop(5); arc_stop_loop(9); }
 
     if (fd_new & 0x01) arc_play(7, 0);   /* fanfare game start -> intro1 */
-    if (fd_new & 0x08) arc_play(6, 0);   /* fanfare phase start -> howhigh */
+    if (fd_new & 0x08) {                  /* phase change: stop loops + fanfare */
+        arc_stop_loop(5); arc_stop_loop(9);
+        arc_play(6, 0);
+    }
     if (fd_new & 0x20) arc_play(3, 0);   /* fanfare score/item  -> itemget */
-    if (ff_new & 0x01) arc_play(4, 0);   /* sfx2 player dead    -> death */
     if (ff_new & 0x04) arc_play(1, 0);   /* sfx2 jump           -> jump */
-    if (ff_new & 0x08) arc_play(0, 0);   /* sfx2 step           -> walking */
     if (fe_new & 0x80) arc_play(2, 0);   /* sfx hit             -> jumpbar */
     if (fe_new & 0x01) arc_play(2, 0);   /* sfx fall            -> jumpbar */
 
