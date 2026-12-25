@@ -78,13 +78,21 @@ recordings. `frame_begin`:
 The first frame only records the flags: power-on RAM is garbage (0x0F/0xF0)
 and must not be read as a rising edge.
 
-Mixing: per-voice gain (loops/music 0.6, SFX 1.0) plus a soft tanh-like
-limiter (linear to +/-24000, asymptote to +/-32767) instead of the old hard
-clamp, so overlapping voices do not clip audibly. Loops (hammer/bgm) are
-stopped on death ($96==0xFF or $FF&01 edge) and on phase change ($FD&08
-edge), not only when $06A3 changes. Walking ($FF&08) uses a sticky latch:
-any frame where the bit is seen counts as one step (the raw transient value
-can miss steps), consumed so the next step re-arms.
+Mixing: per-voice gain (loops/music 85%, SFX 100%) plus a soft tanh-like
+limiter (linear to +/-27000, asymptote to +/-32767) instead of the old hard
+clamp, so overlapping voices do not clip audibly. The loop gain was raised
+from 60% (music was too quiet next to the one-shots) and the limiter knee
+from 24000 to 27000 (less aggressive; hammer+music stays under the knee).
+**Loop crossfade**: over the last ~10 ms (441 samples) of a looping clip the
+tail is blended out while the head fades in, so the wrap seam is continuous.
+`bacmusic` is only ~1.16 s and wraps ~0.86 times per second; the old hard
+wrap was a -222 sample step (the "choppy music" click). Verified headless:
+seam step -222 -> smooth ramp, music-only rms 2134 -> 2864, peak 29443 (no
+hard clamp). Loops (hammer/bgm) are stopped on death ($96==0xFF or $FF&01
+edge) and on phase change ($FD&08 edge), not only when $06A3 changes.
+Walking ($FF&08) uses a sticky latch: any frame where the bit is seen counts
+as one step (the raw transient value can miss steps), consumed so the next
+step re-arms.
 
 Validate headless with `scripts/test-audio.sh` (needs the game-folder binary,
 since clips load from `<exe dir>/arcade`): it runs `--wav-out` with
@@ -105,3 +113,14 @@ e.g. mkwong98's "Donkey Kong (JU) HD Pack" (nesdev thread t=17561). Its
 `<supportedRom>` is World (Rev A) = World Rev 1 data, so it matches.
 `scripts/gen_dk_hdpack.py <rom.nes> <out-dir>` generates a palette-aware 4x
 pack from the CHR + the palette tables in the PRG.
+
+Diagnosis (debug `NESRECOMP_HDPACK_DEBUG=1`, BG unmatched -> magenta): the
+pack loads cleanly (ver=101, scale=4, 20 imgs, 951 tiles, 1049 conditions,
+4 backgrounds, CHR-ROM index match; no missing images; every `<tile>` CHR
+index 0..511 is in range for the 4 KB CHR). In gameplay ~17% of tiles match
+(the pack redraws Mario/barrels/buildings/etc.; the black BG stays native by
+design). **Known gap: the title-screen logo does not match** - on the title
+screen only the lower text band matches, the logo area (top) is magenta.
+Fixing it needs the logo's actual tile index + palette and a condition that
+points at the existing logo art (`dk.png` / `donkeykong01.png`); that is pack
+authoring, not a quick fix, and third-party PNGs must not be committed.

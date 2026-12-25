@@ -105,10 +105,14 @@ Dependencias ya clonadas en `port/tools/`: `source-checkout/nesrecomp-master`
 - `src/dk_host_extras.c`: monitor format vía cyc_video, overlay de audio arcade
   (10 clips + disparo por RAM), fila de menú `dk.arcade_audio`
   (CHOICE Arcade/NES) y persistencia en `config.ini [Game] ArcadeAudio`.
-- Audio arcade mejorado: ganancia por voz (loops 0.6 / SFX 1.0), limitador
-  suave (asíntota a ±32767) en vez del clamp duro; loops parados al morir
-  ($96==0xFF / flanco $FF&01) y al cambiar de fase (flanco $FD&08); walking
-  con latch sticky de `$FF&08` (no se pierden pasos).
+- Audio arcade mejorado: ganancia por voz (loops 85 / SFX 100), limitador
+  suave (asíntota a ±32767, rodilla ±27000) en vez del clamp duro; **crossfade
+  de ~10 ms en el punto de loop** de los clips en bucle (bacmusic ~1,16 s gira
+  ~0,86/s; el wrap duro era un paso de -222 = música entrecortada). Loops
+  parados al morir ($96==0xFF / flanco $FF&01) y al cambiar de fase (flanco
+  $FD&08); walking con latch sticky de `$FF&08` (no se pierden pasos).
+  Verificado headless: seam -222 -> rampa suave, rms música 2134->2864, peak
+  29443 (sin clamp duro).
 - `scripts/test-audio.sh`: validación headless del audio (`--wav-out` sin
   display, comprueba no-silencio + energía en las ventanas de los clips).
 - HD pack por ruta de mods: `mods/packages/dk-hd-mkwong98/1.0.0/`
@@ -121,14 +125,22 @@ Dependencias ya clonadas en `port/tools/`: `source-checkout/nesrecomp-master`
 - Audio arcade:
   - clips propios para Hit/Fall (hoy `jumpbar` como aproximación) y `walking`
     por estado/movimiento (hecho: latch sticky de `$FF&08`).
-  - volumen: hecho (ganancia por voz + limitador suave).
+  - volumen: hecho (ganancia por voz loops 85 + limitador suave rodilla 27000
+    + crossfade de loop; música ya no queda floja ni chopera).
   - completar fanfarrias (PhaseComplete `$02`, KongDefeated `$04`,
     KongFalling `$10`, GamePause `$40`) con los WAV que existan
     (classicgaming.cc solo publica los 10 clips actuales; el resto da 404).
   - parar loops al morir / cambiar de fase: hecho.
+  - bucle de música MÁS largo: pendiente. Zophar tiene "Stage 1 BGM" de 15,6 s
+    (fi.zophar.net/.../06 Stage 1 BGM.mp3) pero es otra interpretación (corr
+    0,45 con bacmusic) y desvanece al final; no adoptado sin oído. El
+    crossfade del clip actual es el arreglo fiable.
 - Menú: revisar persistencia de "Monitor format"; añadir fila de volumen.
-- HD pack: condiciones del pack que no casan (logo del título); usar
-  `NESRECOMP_HDPACK_DEBUG=1`.
+- HD pack: el logo del título NO casa (diagnóstico hecho: solo casa la banda
+  inferior de texto; el logo superior sale magenta). Arreglar = hallar el tile
+  + paleta reales del logo y una condición que apunte al arte ya existente
+  (`dk.png`/`donkeykong01.png`); es authoring del pack, no un fix rápido, y no
+  se commitean PNGs de terceros. Usar `NESRECOMP_HDPACK_DEBUG=1`.
 - Pruebas: hecho `scripts/test-audio.sh` (`--wav-out` sin display); falta
   validar `--present-out` (1024x960 con HD) sin display.
 - Script de build Linux (`scripts/build-linux.sh`) y README en español.
