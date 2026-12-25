@@ -244,9 +244,15 @@ static const RecompRuntimeUiCallbacks menu_callbacks = {
  * (mono s16le 44100 Hz). */
 #define ARC_MAX_VOICES 8
 /* Per-voice gain in percent: loops/music sit lower than one-shots so that a
- * hammer theme plus an SFX does not slam into the limiter. */
+ * hammer theme plus an SFX does not slam into the limiter. 85% keeps the music
+ * audible (0.6 was too quiet next to the one-shots) while headroom stays for
+ * overlaps below the limiter knee. */
 #define ARC_SFX_GAIN 100
-#define ARC_LOOP_GAIN 60
+#define ARC_LOOP_GAIN 85
+/* Loop crossfade length in samples (~10 ms at 44100 Hz): the tail of a looping
+ * clip is blended into its head at every wrap, so the loop seam does not click
+ * (bacmusic is only ~1.16 s and wraps ~0.86 times per second). */
+#define ARC_XFADE 441
 typedef struct { int16_t *data; uint32_t frames; } ArcClip;
 typedef struct { int clip; uint32_t pos; int loop; int active; int gain; } ArcVoice;
 
@@ -315,14 +321,15 @@ static void arc_stop_loop(int clip) {
             arc_voices[i].active = 0;
 }
 
-/* Soft limiter instead of the old hard clamp: linear up to +/-24000, then a
+/* Soft limiter instead of the old hard clamp: linear up to +/-27000, then a
  * tanh-like asymptote to +/-32767, so overlapping voices saturate gently
- * instead of clipping audibly. */
+ * instead of clipping audibly. The knee was raised from 24000: with the music
+ * at 85% a hammer theme plus a one-shot no longer gets squashed. */
 static int32_t arc_soft_limit(int32_t x) {
     int32_t a = x >= 0 ? x : -x;
-    if (a <= 24000) return x;
-    int32_t over = a - 24000;
-    int32_t lim = 24000 + (over * 8767) / (over + 8767);  /* -> 32767 asymptotically */
+    if (a <= 27000) return x;
+    int32_t over = a - 27000;
+    int32_t lim = 27000 + (over * 5767) / (over + 5767);  /* -> 32767 asymptotically */
     return x > 0 ? lim : -lim;
 }
 
@@ -332,11 +339,27 @@ static void arcade_audio_mix(void *ctx, int16_t *samples, size_t count) {
         ArcVoice *v = &arc_voices[i];
         if (!v->active) continue;
         ArcClip *c = &arc_clips[v->clip];
+        uint32_t frames = c->frames;
+        /* Loop crossfade: over the last F samples of a looping clip, blend the
+         * tail out while the head fades in, so the wrap seam is continuous
+         * (bacmusic is ~1.16 s and wraps ~0.86 times per second -> audible
+         * click without this). The head samples consumed by the fade are
+         * skipped after the wrap, so nothing is heard twice. */
+        int F = v->loop && frames >= 2 ? (ARC_XFADE < (int)frames / 2 ? ARC_XFADE : (int)frames / 2) : 0;
         for (size_t k = 0; k < count; k++) {
-            int32_t s = (int32_t)samples[k] + (int32_t)((int32_t)c->data[v->pos] * v->gain / 100);
+            int32_t val;
+            if (F && v->pos + (uint32_t)F >= frames) {
+                int j = (int)(v->pos - (frames - (uint32_t)F));   /* 0 .. F-1 */
+                int32_t old = c->data[v->pos];
+                int32_t head = c->data[j];
+                val = (int32_t)((old * (F - 1 - j) + head * j) / (F - 1)) * v->gain / 100;
+            } else {
+                val = (int32_t)((int32_t)c->data[v->pos] * v->gain / 100);
+            }
+            int32_t s = (int32_t)samples[k] + val;
             samples[k] = (int16_t)arc_soft_limit(s);
-            if (++v->pos >= c->frames) {
-                if (v->loop) v->pos = 0;
+            if (++v->pos >= frames) {
+                if (v->loop) v->pos = (uint32_t)F;           /* head already consumed by the fade */
                 else { v->active = 0; break; }
             }
         }
