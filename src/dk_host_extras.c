@@ -6,13 +6,23 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
+#include "cyc_core.h"
 
 #ifdef CYC_WITH_RECOMP_UI
 #include "recomp_runtime_ui.h"
 #include "cyc_ui.h"
+#include "cyc_video.h"
+
+static int arc_audio_off(void);
+static void arc_audio_set(int off);
 
 static const char *const monitor_formats[] = { "4:3", "16:9", "21:9", "32:9" };
+static const char *const arcade_audio_choices[] = { "Arcade (replace NES)", "NES original" };
 static const RecompRuntimeUiItem menu_items[] = {
+    { "dk.arcade_audio", "Audio", "Music & SFX",
+      "Arcade (replace NES): mute the NES APU and play the Donkey Kong arcade samples. NES original: untouched NES audio.",
+      RECOMP_RUNTIME_UI_CHOICE, 0, 1, 1, arcade_audio_choices, 2, NULL },
     { "dk.monitor_format", "Display", "Monitor format",
       "Sets the window or fullscreen canvas. The game image keeps its selected aspect and the arcade bezel fills the extra space.",
       RECOMP_RUNTIME_UI_CHOICE, 0, 3, 1, monitor_formats, 4, NULL },
@@ -187,15 +197,30 @@ static void achievements_frame_end(void *context) { (void)context; rl_ach_frame(
 static int get_value(void *context, const RecompRuntimeUiItem *item, int *out)
 {
     (void)context;
+    if (item && !strcmp(item->key, "dk.arcade_audio") && out) {
+        *out = arc_audio_off() ? 1 : 0;
+        return 1;
+    }
     if (!item || strcmp(item->key, "dk.monitor_format") || !out) return 0;
-    *out = cyc_host_monitor_format();
+    /* Current NESRecomp exposes the aspect through cyc_video (the former
+     * cyc_host_monitor_format helpers are gone). 0..3 = stock/16:9/21:9/32:9. */
+    int mode = cyc_video_mode();
+    *out = (mode >= 0 && mode <= 3) ? mode : 0;
     return 1;
 }
 
 static int set_value(void *context, const RecompRuntimeUiItem *item, int value)
 {
     (void)context;
-    return item && !strcmp(item->key, "dk.monitor_format") && cyc_host_set_monitor_format(value);
+    if (item && !strcmp(item->key, "dk.arcade_audio")) {
+        if (value < 0 || value > 1) return 0;
+        arc_audio_set(value == 1);
+        return 1;
+    }
+    if (!item || strcmp(item->key, "dk.monitor_format")) return 0;
+    if (value < 0 || value > 3) return 0;
+    cyc_video_set_mode(value);
+    return 1;
 }
 
 static const RecompRuntimeUiCallbacks menu_callbacks = {
@@ -208,17 +233,203 @@ static const RecompRuntimeUiCallbacks menu_callbacks = {
 };
 #endif
 
+
+/* ---- Arcade audio overlay -------------------------------------------------
+ * Replaces the NES APU output with Donkey Kong arcade PCM samples (the arcade
+ * board has no sound chip: i8035 + DAC). The NES APU is muted and arcade clips
+ * are triggered from the game's own sound-RAM flags (Donkey-Kong-NES-
+ * Disassembly / Data Crystal RAM map): $FC music, $FD fanfares, $FE sfx
+ * (01=Fall,02=Spring,80=Hit), $FF sfx2 (01=Dead,04=Jump,08=Step), $06A3 current
+ * music ($02=25M,$10=100M,$20=HurryUp,$40=Hammer). PCM: <exe>/arcade/*.pcm
+ * (mono s16le 44100 Hz). */
+#define ARC_MAX_VOICES 8
+typedef struct { int16_t *data; uint32_t frames; } ArcClip;
+typedef struct { int clip; uint32_t pos; int loop; int active; } ArcVoice;
+
+static ArcClip arc_clips[10];
+static ArcVoice arc_voices[ARC_MAX_VOICES];
+static int arc_loaded, arc_music_known, arc_flags_known;
+static unsigned char arc_prev_fd, arc_prev_fe, arc_prev_ff, arc_prev_music, arc_prev_status;
+static int arc_status_known;
+
+static const char *const arc_names[10] = {
+    "walking", "jump", "jumpbar", "itemget", "death",
+    "hammer", "howhigh", "intro1", "intro1_long", "bacmusic"
+};
+
+static void arc_load_clip(int i, const char *dir) {
+    char path[1200];
+    snprintf(path, sizeof path, "%s/%s.pcm", dir, arc_names[i]);
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+    if (n <= 1) { fclose(f); return; }
+    int16_t *buf = (int16_t *)malloc((size_t)n);
+    if (!buf) { fclose(f); return; }
+    if (fread(buf, 1, (size_t)n, f) != (size_t)n) { free(buf); fclose(f); return; }
+    fclose(f);
+    arc_clips[i].data = buf;
+    arc_clips[i].frames = (uint32_t)(n / 2);
+}
+
+static void arcade_audio_init(void) {
+    if (arc_loaded) return;
+    arc_loaded = 1;
+    char dir[1024] = "arcade", exe[1024];
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    if (n > 0) {
+        exe[n] = 0;
+        char *s = strrchr(exe, '/');
+        if (s) { *s = 0; snprintf(dir, sizeof dir, "%s/arcade", exe); }
+    }
+    for (int i = 0; i < 10; i++) arc_load_clip(i, dir);
+}
+
+static void arc_play(int clip, int loop) {
+    if (clip < 0 || clip >= 10 || !arc_clips[clip].data) return;
+    if (loop) {
+        for (int i = 0; i < ARC_MAX_VOICES; i++)
+            if (arc_voices[i].active && arc_voices[i].clip == clip && arc_voices[i].loop) return;
+    }
+    for (int i = 0; i < ARC_MAX_VOICES; i++) {
+        if (!arc_voices[i].active) {
+            arc_voices[i].clip = clip; arc_voices[i].pos = 0;
+            arc_voices[i].loop = loop; arc_voices[i].active = 1;
+            return;
+        }
+    }
+}
+
+static void arc_stop_loop(int clip) {
+    for (int i = 0; i < ARC_MAX_VOICES; i++)
+        if (arc_voices[i].active && arc_voices[i].clip == clip && arc_voices[i].loop)
+            arc_voices[i].active = 0;
+}
+
+static void arcade_audio_mix(void *ctx, int16_t *samples, size_t count) {
+    (void)ctx;
+    for (int i = 0; i < ARC_MAX_VOICES; i++) {
+        ArcVoice *v = &arc_voices[i];
+        if (!v->active) continue;
+        ArcClip *c = &arc_clips[v->clip];
+        for (size_t k = 0; k < count; k++) {
+            int32_t s = (int32_t)samples[k] + c->data[v->pos];
+            if (s > 32767) s = 32767; else if (s < -32768) s = -32768;
+            samples[k] = (int16_t)s;
+            if (++v->pos >= c->frames) {
+                if (v->loop) v->pos = 0;
+                else { v->active = 0; break; }
+            }
+        }
+    }
+}
+
+static int arc_disabled = -1;
+
+static int arc_audio_off(void) {
+    if (arc_disabled < 0) arc_disabled = getenv("DK_NO_ARCADE") != NULL;
+    return arc_disabled;
+}
+
+static void arc_stop_all(void) {
+    for (int i = 0; i < ARC_MAX_VOICES; i++) arc_voices[i].active = 0;
+}
+
+/* Menu row: switch between the arcade overlay and the original NES audio. */
+static void arc_audio_set(int off) {
+    arc_disabled = off ? 1 : 0;
+    if (off) {
+        arc_stop_all();
+        cyc_mod_set_apu_audio_mute(0);
+    } else {
+        arc_flags_known = 0; arc_status_known = 0; arc_music_known = 0;
+        cyc_mod_set_apu_audio_mute(0x1F);
+    }
+}
+
+static void arcade_load_setting(void *ctx, const char *key, const char *value) {
+    (void)ctx;
+    if (key && value && !strcmp(key, "ArcadeAudio")) arc_disabled = atoi(value) ? 0 : 1;
+}
+
+static void arcade_save_settings(void *ctx, FILE *f) {
+    (void)ctx;
+    if (f) fprintf(f, "ArcadeAudio = %d\n", arc_audio_off() ? 0 : 1);
+}
+
+static void arcade_audio_frame(void *ctx) {
+    (void)ctx;
+    if (arc_audio_off()) { cyc_mod_set_apu_audio_mute(0); return; }  /* NES audio */
+    cyc_mod_set_apu_audio_mute(0x1F);   /* silence the NES APU; arcade overlay speaks */
+    arcade_audio_init();
+    const uint8_t *ram = cyc_cpu_ram();
+    if (!ram) return;
+
+    unsigned char fd = ram[0xFD], fe = ram[0xFE], ff = ram[0xFF], cur = ram[0x06A3];
+    unsigned char fd_new = 0, fe_new = 0, ff_new = 0;
+    if (!arc_flags_known) {
+        /* Power-on RAM is garbage (0x0F/0xF0): take it as the starting state
+         * instead of reading a rock-solid "rising edge" from it. */
+        arc_flags_known = 1;
+        arc_prev_fd = fd; arc_prev_fe = fe; arc_prev_ff = ff;
+    } else {
+        fd_new = fd & (unsigned char)~arc_prev_fd;
+        fe_new = fe & (unsigned char)~arc_prev_fe;
+        ff_new = ff & (unsigned char)~arc_prev_ff;
+    }
+
+    unsigned char st = ram[0x96];
+    if (!arc_status_known) { arc_status_known = 1; arc_prev_status = st; }
+    else if (st != arc_prev_status) {
+        if (st == 0x04) arc_play(1, 0);        /* status 04: jump */
+        else if (st == 0xFF) arc_play(4, 0);   /* status FF: dead */
+        arc_prev_status = st;
+    }
+
+    if (fd_new & 0x01) arc_play(7, 0);   /* fanfare game start -> intro1 */
+    if (fd_new & 0x08) arc_play(6, 0);   /* fanfare phase start -> howhigh */
+    if (fd_new & 0x20) arc_play(3, 0);   /* fanfare score/item  -> itemget */
+    if (ff_new & 0x01) arc_play(4, 0);   /* sfx2 player dead    -> death */
+    if (ff_new & 0x04) arc_play(1, 0);   /* sfx2 jump           -> jump */
+    if (ff_new & 0x08) arc_play(0, 0);   /* sfx2 step           -> walking */
+    if (fe_new & 0x80) arc_play(2, 0);   /* sfx hit             -> jumpbar */
+    if (fe_new & 0x01) arc_play(2, 0);   /* sfx fall            -> jumpbar */
+
+    if (!arc_music_known || cur != arc_prev_music) {
+        arc_music_known = 1;
+        arc_prev_music = cur;
+        arc_stop_loop(5);  /* hammer */
+        arc_stop_loop(9);  /* bgm */
+        if (cur == 0x40) arc_play(5, 1);              /* hammer theme */
+        else if (cur == 0x02 || cur == 0x10) arc_play(9, 1); /* 25M/100M bgm */
+        else if (cur == 0x20) arc_play(9, 1);         /* hurry-up bgm */
+    }
+
+    arc_prev_fd = fd; arc_prev_fe = fe; arc_prev_ff = ff;
+}
+
 #ifdef CYC_WITH_RECOMP_UI
 static const CycHostExtras extras = {
     .menu_items = menu_items,
     .menu_item_count = sizeof(menu_items) / sizeof(menu_items[0]),
     .menu_callbacks = &menu_callbacks,
     .power_on = achievements_power_on,
+    .frame_begin = arcade_audio_frame,
     .frame_end = achievements_frame_end,
-    .ui_render = ra_ui_idle
+    .ui_render = ra_ui_idle,
+    .audio_rate = 44100,
+    .audio_mix = arcade_audio_mix,
+    .load_setting = arcade_load_setting,
+    .save_settings = arcade_save_settings
 };
 #else
-static const CycHostExtras extras = {0};
+static const CycHostExtras extras = {
+    .frame_begin = arcade_audio_frame,
+    .audio_rate = 44100,
+    .audio_mix = arcade_audio_mix,
+    .load_setting = arcade_load_setting,
+    .save_settings = arcade_save_settings
+};
 #endif
 
 const CycHostExtras *cyc_host_extras(void) { return &extras; }
